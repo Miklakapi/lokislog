@@ -4,31 +4,26 @@ package lokislog
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
+	"maps"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 )
 
-// Handler sends every record in its own request and waits for the answer.
-// It is meant for applications that log little, so there is no queue and no batching.
+// Handler queues records and sends them in the background, so logging does not wait for Loki.
+// A record goes out at once, those that arrive during a request leave together in the next one.
 type Handler struct {
-	cfg    Config
 	level  slog.Level
-	labels map[string]string
-	client *http.Client
+	sender *sender
 
 	text   slog.Handler // Formats the line.
 	buffer *bytes.Buffer
 	lock   *sync.Mutex
 }
 
-// New returns a handler whose records have the labels job and host.
+// New returns a handler whose records have the labels job and host, and those of the config.
+// Close it before the application exits, or the queued records are lost.
 func New(cfg Config, job string, level slog.Level) (*Handler, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -45,13 +40,15 @@ func New(cfg Config, job string, level slog.Level) (*Handler, error) {
 		return nil, err
 	}
 
+	labels := map[string]string{}
+	maps.Copy(labels, cfg.Labels)
+	labels["job"], labels["host"] = job, host
+
 	buffer := &bytes.Buffer{}
 
 	return &Handler{
-		cfg:    cfg,
 		level:  level,
-		labels: map[string]string{"job": job, "host": host},
-		client: client,
+		sender: startSender(cfg, labels, client),
 		text: slog.NewTextHandler(buffer, &slog.HandlerOptions{
 			Level:       slog.LevelDebug,
 			ReplaceAttr: dropTime, // Loki stores the time itself.
@@ -65,15 +62,29 @@ func (h *Handler) Enabled(_ context.Context, level slog.Level) bool {
 	return level >= h.level
 }
 
+// Handle queues the record. It fails only when the record cannot be queued.
 func (h *Handler) Handle(ctx context.Context, record slog.Record) error {
-	// A failing sink reports on stderr, because logging it would feed it back into itself.
-	// slog ignores the error, it is for callers that must know whether a line arrived.
-	err := h.push(ctx, record)
+	line, err := h.format(ctx, record)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "loki:", err)
+		return report(err)
 	}
 
-	return err
+	return report(h.sender.enqueue(entry(record, line)))
+}
+
+// Send delivers the record at once, whatever its level, and tells whether Loki took it.
+func (h *Handler) Send(ctx context.Context, record slog.Record) error {
+	line, err := h.format(ctx, record)
+	if err != nil {
+		return err
+	}
+
+	return h.sender.push(ctx, [][2]string{entry(record, line)})
+}
+
+// Close sends the queued records and stops the handler, and all that were made from it.
+func (h *Handler) Close() {
+	h.sender.close()
 }
 
 func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -86,52 +97,6 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 	next := *h
 	next.text = h.text.WithGroup(name)
 	return &next
-}
-
-func (h *Handler) push(ctx context.Context, record slog.Record) error {
-	line, err := h.format(ctx, record)
-	if err != nil {
-		return err
-	}
-
-	body, err := json.Marshal(map[string]any{
-		"streams": []any{map[string]any{
-			"stream": h.labels,
-			"values": [][2]string{{strconv.FormatInt(record.Time.UnixNano(), 10), line}},
-		}},
-	})
-	if err != nil {
-		return err
-	}
-
-	// A record about a canceled request has to arrive too, the client's timeout still applies.
-	request, err := http.NewRequestWithContext(context.WithoutCancel(ctx), http.MethodPost, h.cfg.URL, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Content-Type", "application/json")
-	if auth := h.cfg.BasicAuth; auth != nil {
-		request.SetBasicAuth(auth.Username, auth.Password)
-	}
-
-	response, err := h.client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode >= 300 {
-		return rejection(response)
-	}
-
-	return nil
-}
-
-// Loki says in the body why it rejected a record.
-func rejection(response *http.Response) error {
-	reason, _ := io.ReadAll(io.LimitReader(response.Body, 512))
-
-	return fmt.Errorf("unexpected status: %s: %s", response.Status, bytes.TrimSpace(reason))
 }
 
 func (h *Handler) format(ctx context.Context, record slog.Record) (string, error) {

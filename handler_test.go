@@ -1,7 +1,6 @@
 package lokislog
 
 import (
-	"context"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -10,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,14 +39,13 @@ func TestSendsRecordAboveLevel(t *testing.T) {
 	defer server.Close()
 
 	cfg := Config{URL: server.URL, BasicAuth: &BasicAuth{Username: "app", Password: "secret"}}
-	log := slog.New(newHandler(t, cfg)).With("command", "scan")
+	cfg.Labels = map[string]string{"device_id": "panel", "job": "ignored"}
+	handler := newHandler(t, cfg)
+	log := slog.New(handler).With("command", "scan")
 
 	log.Info("ignored")
-	if requests != 0 {
-		t.Fatal("a record below the level was sent")
-	}
-
 	log.Error("save failed", "error", "no database")
+	handler.Close()
 	if requests != 1 {
 		t.Fatalf("requests = %d, want 1", requests)
 	}
@@ -57,8 +56,12 @@ func TestSendsRecordAboveLevel(t *testing.T) {
 
 	host, _ := os.Hostname()
 	stream := body.Streams[0]
-	if stream.Stream["job"] != "app" || stream.Stream["host"] != host {
+	if stream.Stream["job"] != "app" || stream.Stream["host"] != host || stream.Stream["device_id"] != "panel" {
 		t.Errorf("labels = %v", stream.Stream)
+	}
+
+	if len(stream.Values) != 1 {
+		t.Fatalf("values = %v, a record below the level was sent", stream.Values)
 	}
 
 	line := stream.Values[0][1]
@@ -76,26 +79,71 @@ func TestUnreachableLokiIsReported(t *testing.T) {
 	cfg := Config{URL: "http://127.0.0.1:1", Timeout: 100 * time.Millisecond}
 	record := slog.NewRecord(time.Now(), slog.LevelError, "nobody listens", 0)
 
-	if err := newHandler(t, cfg).Handle(t.Context(), record); err == nil {
+	if err := newHandler(t, cfg).Send(t.Context(), record); err == nil {
 		t.Error("a lost record looks delivered")
 	}
 }
 
-func TestSendsAfterContextIsCanceled(t *testing.T) {
-	requests := 0
+func TestRecordsOfABusyMomentLeaveTogether(t *testing.T) {
+	var sizes []int
+	arrived, release := make(chan struct{}, 2), make(chan struct{})
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		w.WriteHeader(http.StatusNoContent)
+		var body push
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		sizes = append(sizes, len(body.Streams[0].Values))
+		arrived <- struct{}{}
+		<-release
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	handler := newHandler(t, Config{URL: server.URL})
+	log := slog.New(handler)
 
-	slog.New(newHandler(t, Config{URL: server.URL})).ErrorContext(ctx, "request aborted")
+	log.Error("first")
+	<-arrived
+	log.Error("second")
+	log.Error("third")
+	close(release)
+	handler.Close()
 
-	if requests != 1 {
-		t.Fatalf("requests = %d, want 1", requests)
+	if !slices.Equal(sizes, []int{1, 2}) {
+		t.Errorf("records in requests = %v, want [1 2]", sizes)
+	}
+}
+
+func TestFullQueueDoesNotBlock(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer server.Close()
+
+	handler := newHandler(t, Config{URL: server.URL})
+	record := slog.NewRecord(time.Now(), slog.LevelError, "flood", 0)
+
+	var err error
+	for range 2*queueSize + 1 {
+		if err = handler.Handle(t.Context(), record); err != nil {
+			break
+		}
+	}
+	close(release)
+
+	if err == nil {
+		t.Error("the queue has no limit")
+	}
+}
+
+func TestClosedHandlerDropsRecords(t *testing.T) {
+	handler := newHandler(t, Config{URL: "http://127.0.0.1:1"})
+	handler.Close()
+	handler.Close()
+
+	if err := handler.Handle(t.Context(), slog.NewRecord(time.Now(), slog.LevelError, "late", 0)); err == nil {
+		t.Error("a record was queued after Close")
 	}
 }
 
@@ -106,7 +154,7 @@ func TestRejectionHasReason(t *testing.T) {
 	defer server.Close()
 
 	record := slog.NewRecord(time.Now(), slog.LevelError, "old news", 0)
-	err := newHandler(t, Config{URL: server.URL}).Handle(t.Context(), record)
+	err := newHandler(t, Config{URL: server.URL}).Send(t.Context(), record)
 
 	if err == nil || !strings.Contains(err.Error(), "entry too far behind") {
 		t.Errorf("error = %v", err)
@@ -123,7 +171,7 @@ func TestRedirectIsNotADelivery(t *testing.T) {
 
 	record := slog.NewRecord(time.Now(), slog.LevelError, "moved", 0)
 
-	if err := newHandler(t, Config{URL: server.URL}).Handle(t.Context(), record); err == nil {
+	if err := newHandler(t, Config{URL: server.URL}).Send(t.Context(), record); err == nil {
 		t.Error("a redirected record looks delivered")
 	}
 }
@@ -142,7 +190,9 @@ func TestTrustsOwnCA(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	slog.New(newHandler(t, Config{URL: server.URL, CAFile: caFile})).Error("over TLS")
+	handler := newHandler(t, Config{URL: server.URL, CAFile: caFile})
+	slog.New(handler).Error("over TLS")
+	handler.Close()
 
 	if requests != 1 {
 		t.Fatalf("requests = %d, want 1", requests)
@@ -174,5 +224,7 @@ func newHandler(t *testing.T, cfg Config) *Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(handler.Close)
+
 	return handler
 }

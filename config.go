@@ -17,11 +17,12 @@ const defaultTimeout = 3 * time.Second
 
 // Config can be a part of the application's own YAML configuration.
 type Config struct {
-	URL                string        `yaml:"url"`
-	Timeout            time.Duration `yaml:"timeout"` // Default 3s.
-	BasicAuth          *BasicAuth    `yaml:"basic_auth"`
-	CAFile             string        `yaml:"ca_file"` // For a certificate from a local CA.
-	InsecureSkipVerify bool          `yaml:"insecure_skip_verify"`
+	URL                string            `yaml:"url"`
+	Timeout            time.Duration     `yaml:"timeout"` // Default 3s.
+	BasicAuth          *BasicAuth        `yaml:"basic_auth"`
+	CAFile             string            `yaml:"ca_file"` // For a certificate from a local CA.
+	InsecureSkipVerify bool              `yaml:"insecure_skip_verify"`
+	Labels             map[string]string `yaml:"labels"` // Added to job and host.
 }
 
 type BasicAuth struct {
