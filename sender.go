@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // The most records that wait for Loki, newer ones are dropped.
@@ -129,7 +130,12 @@ func rejection(response *http.Response) error {
 }
 
 func entry(record slog.Record, line string) [2]string {
-	return [2]string{strconv.FormatInt(record.Time.UnixNano(), 10), line}
+	at := record.Time
+	if at.IsZero() {
+		at = time.Now() // Loki rejects the whole request for a time it cannot take.
+	}
+
+	return [2]string{strconv.FormatInt(at.UnixNano(), 10), line}
 }
 
 // A failing sink reports on stderr, because logging it would feed it back into itself.

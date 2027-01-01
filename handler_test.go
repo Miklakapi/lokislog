@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -196,6 +197,16 @@ func TestTrustsOwnCA(t *testing.T) {
 
 	if requests != 1 {
 		t.Fatalf("requests = %d, want 1", requests)
+	}
+}
+
+func TestRecordWithoutTimeIsSentAsNew(t *testing.T) {
+	before := time.Now()
+
+	sent := entry(slog.Record{}, "line")
+
+	if at, err := strconv.ParseInt(sent[0], 10, 64); err != nil || at < before.UnixNano() {
+		t.Errorf("time = %q", sent[0])
 	}
 }
 
